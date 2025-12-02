@@ -1,0 +1,45 @@
+name: Deploy to Google Cloud Run
+
+# This workflow triggers after the 'Build, Test and Publish Images' workflow completes.
+# It deploys images published to ghcr.io/<owner>/...:latest to Cloud Run services.
+
+on:
+  workflow_run:
+    workflows: ["Build, Test and Publish Images"]
+    types:
+      - completed
+
+jobs:
+  deploy:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v1
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set GCP project
+        run: |
+          gcloud config set project ${{ secrets.GCP_PROJECT }}
+          gcloud config set run/region ${{ secrets.GCP_REGION }}
+
+      - name: Deploy backend to Cloud Run
+        uses: google-github-actions/deploy-cloudrun@v1
+        with:
+          service: ${{ secrets.CLOUDRUN_BACKEND_SERVICE | default('ai-social-backend') }}
+          image: ghcr.io/${{ github.repository_owner }}/ai-social-backend:latest
+          allow-unauthenticated: true
+
+      - name: Deploy frontend to Cloud Run
+        uses: google-github-actions/deploy-cloudrun@v1
+        with:
+          service: ${{ secrets.CLOUDRUN_FRONTEND_SERVICE | default('ai-social-frontend') }}
+          image: ghcr.io/${{ github.repository_owner }}/ai-social-frontend:latest
+          allow-unauthenticated: true

@@ -1,0 +1,6 @@
+/.venv
+/logs
+/.backend.pid
+/.frontend.pid
+node_modules/
+/.env

@@ -1,0 +1,4 @@
+Notes:
+- Run `chmod +x scripts/*.sh` once after cloning.
+- If you prefer not to background processes, open two terminals and run `./scripts/run_backend.sh` and `./scripts/run_frontend.sh`.
+- To view dev logs: `tail -f logs/backend.log logs/frontend.log`

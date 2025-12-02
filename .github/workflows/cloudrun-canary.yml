@@ -1,0 +1,181 @@
+name: Cloud Run Canary Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: 'Service to deploy (backend|frontend)'
+        required: true
+        default: 'backend'
+      image_tag:
+        description: 'Image tag to deploy (defaults to latest)'
+        required: false
+        default: 'latest'
+      wait_seconds:
+        description: 'Seconds to wait between each rollout step'
+        required: false
+        default: '30'
+      retries:
+        description: 'Health check retries per step'
+        required: false
+        default: '3'
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v1
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set GCP project & region
+        run: |
+          gcloud config set project ${{ secrets.GCP_PROJECT }}
+          gcloud config set run/region ${{ secrets.GCP_REGION }}
+
+      - name: Prepare variables
+        run: |
+          SERVICE_NAME="${{ github.event.inputs.service }}"
+          IMAGE_TAG="${{ github.event.inputs.image_tag }}"
+          WAIT_SECONDS="${{ github.event.inputs.wait_seconds }}"
+          RETRIES="${{ github.event.inputs.retries }}"
+          if [ -z "$IMAGE_TAG" ]; then IMAGE_TAG=latest; fi
+          echo "SERVICE_NAME=$SERVICE_NAME" >> $GITHUB_ENV
+          echo "IMAGE_TAG=$IMAGE_TAG" >> $GITHUB_ENV
+          echo "WAIT_SECONDS=$WAIT_SECONDS" >> $GITHUB_ENV
+          echo "RETRIES=$RETRIES" >> $GITHUB_ENV
+          IMAGE="ghcr.io/${{ github.repository_owner }}/ai-social-${SERVICE_NAME}:$IMAGE_TAG"
+          echo "IMAGE=$IMAGE" >> $GITHUB_ENV
+
+      - name: Get current active revision (if any)
+        id: get_prev
+        run: |
+          PREV=$(gcloud run services describe "$SERVICE_NAME" --format="value(status.traffic[?percent==100].revisionName)") || true
+          echo "Previous revision: $PREV"
+          echo "PREV_REV=$PREV" >> $GITHUB_ENV
+
+      - name: Deploy new revision (no traffic)
+        id: deploy
+        run: |
+          echo "Deploying image $IMAGE to Cloud Run service $SERVICE_NAME (no traffic)"
+          REVISION=$(gcloud run deploy "$SERVICE_NAME" --image="$IMAGE" --no-traffic --format='value(status.latestReadyRevisionName)')
+          echo "Revision: $REVISION"
+          echo "REVISION=$REVISION" >> $GITHUB_ENV
+
+      - name: Multi-step rollout with health checks
+        id: rollout
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          STEPS=(10 30 60 100)
+          for PCT in "${STEPS[@]}"; do
+            echo "Shifting $PCT% traffic to revision $REVISION"
+            if [ "$PCT" -lt 100 ]; then
+              # send remaining traffic to previous revision if exists
+              if [ -n "${PREV_REV}" ]; then
+                PREV_PCT=$((100 - PCT))
+                gcloud run services update-traffic "$SERVICE_NAME" --to-revisions "$REVISION"=$PCT,"${PREV_REV}"=$PREV_PCT --platform managed
+              else
+                gcloud run services update-traffic "$SERVICE_NAME" --to-revisions "$REVISION"=$PCT --platform managed
+              fi
+            else
+              gcloud run services update-traffic "$SERVICE_NAME" --to-revisions "$REVISION"=100 --platform managed
+            fi
+
+            echo "Waiting $WAIT_SECONDS seconds before health check..."
+            sleep $WAIT_SECONDS
+
+            URL=$(gcloud run services describe "$SERVICE_NAME" --format='value(status.url)')
+            echo "Service URL: $URL"
+
+            SUCCESS=0
+            for i in $(seq 1 $RETRIES); do
+              HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL/api/health" || true)
+              echo "Attempt $i: HTTP $HTTP_STATUS"
+              if [ "$HTTP_STATUS" = "200" ]; then
+                SUCCESS=1
+                break
+              fi
+              sleep 5
+            done
+
+            if [ "$SUCCESS" -ne 1 ]; then
+              echo "Health check failed at $PCT% rollout. Initiating rollback..."
+              if [ -n "${PREV_REV}" ]; then
+                gcloud run services update-traffic "$SERVICE_NAME" --to-revisions "${PREV_REV}"=100 --platform managed
+                echo "Rolled back to ${PREV_REV}" 
+              else
+                echo "No previous revision to rollback to. Manual intervention required."
+              fi
+              # mark failure for subsequent step to create an issue
+              echo "ROLLBACK_REASON=Health check failed at ${PCT}%" >> $GITHUB_ENV
+              exit 1
+            else
+              echo "Health check passed for $PCT%" 
+            fi
+          done
+
+      - name: Create rollback issue when canary fails
+        if: ${{ steps.rollout.outcome == 'failure' }}
+        uses: peter-evans/create-issue@v4
+        with:
+          title: "Canary rollback: ${{ env.SERVICE_NAME }} failed rollout"
+          body: |
+            A canary rollout for the Cloud Run service **${{ env.SERVICE_NAME }}** failed.
+
+            - Image: ${{ env.IMAGE }}
+            - New revision: ${{ env.REVISION }}
+            - Previous revision: ${{ env.PREV_REV }}
+            - Reason: ${{ env.ROLLBACK_REASON }}
+
+            Please investigate the Cloud Run service logs and recent changes.
+          labels: "canary-rollback,action-required"
+
+      - name: Notify Slack on rollback
+        if: ${{ steps.rollout.outcome == 'failure' && secrets.SLACK_WEBHOOK_URL }}
+        env:
+          SERVICE_NAME: ${{ env.SERVICE_NAME }}
+          IMAGE: ${{ env.IMAGE }}
+          REVISION: ${{ env.REVISION }}
+          PREV_REV: ${{ env.PREV_REV }}
+          ROLLBACK_REASON: ${{ env.ROLLBACK_REASON }}
+        run: |
+          payload="{\"text\":\"Canary rollback for $SERVICE_NAME\nImage: $IMAGE\nRevision: $REVISION\nPrevious: $PREV_REV\nReason: $ROLLBACK_REASON\"}"
+          curl -s -X POST -H 'Content-type: application/json' --data "$payload" "${{ secrets.SLACK_WEBHOOK_URL }}"
+
+      - name: Comment on associated PR (if any)
+        if: ${{ steps.rollout.outcome == 'failure' }}
+        uses: actions/github-script@v6
+        env:
+          SERVICE_NAME: ${{ env.SERVICE_NAME }}
+          IMAGE: ${{ env.IMAGE }}
+          REVISION: ${{ env.REVISION }}
+          PREV_REV: ${{ env.PREV_REV }}
+          ROLLBACK_REASON: ${{ env.ROLLBACK_REASON }}
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            // try to find PRs associated with the head commit of the workflow run
+            const commitSha = context.payload.workflow_run && context.payload.workflow_run.head_commit
+              ? context.payload.workflow_run.head_commit.id
+              : process.env.GITHUB_SHA;
+            if (!commitSha) {
+              console.log('No commit SHA available to search for PRs');
+              return;
+            }
+            const pulls = await github.rest.repos.listPullRequestsAssociatedWithCommit({ owner, repo, commit_sha: commitSha });
+            if (pulls.data.length === 0) {
+              console.log('No associated PR found for commit', commitSha);
+              return;
+            }
+            const pr = pulls.data[0].number;
+            const body = `Canary rollback for **${process.env.SERVICE_NAME}** occurred.\n\nImage: ${process.env.IMAGE}\nRevision: ${process.env.REVISION}\nPrevious revision: ${process.env.PREV_REV}\nReason: ${process.env.ROLLBACK_REASON}`;
+            await github.rest.issues.createComment({ owner, repo, issue_number: pr, body });

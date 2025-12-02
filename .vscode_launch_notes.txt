@@ -1,0 +1,10 @@
+If using VS Code, run the following in zsh to start both services in background:
+
+```zsh
+chmod +x scripts/*.sh
+./scripts/setup_backend.sh
+./scripts/setup_frontend.sh
+./scripts/dev_start.sh
+```
+
+Then view logs under ./logs/ or run the frontend URL shown by Vite.
